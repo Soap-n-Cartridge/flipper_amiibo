@@ -184,6 +184,9 @@ typedef struct {
     bool blast_list;
     volatile bool blasting;
     volatile bool blast_on_air;
+    volatile uint8_t blast_ui_phase;
+    volatile uint32_t blast_ui_seq;
+    uint32_t blast_ui_seen;
     uint32_t blast_index;
     uint8_t blast_saved[AMIIBO_TAG_SIZE];
     FuriThread* blast_thread;
@@ -2065,11 +2068,21 @@ typedef struct {
 #define BLAST_FIELD_GRACE_MS 400
 #define BLAST_WATCHDOG_MS 8000
 #define BLAST_EXIT_JOIN_MS 2000
+#define BLAST_UI_NONE 0
+#define BLAST_UI_ON_AIR 1
+#define BLAST_UI_PAUSE 2
+#define BLAST_UI_FAIL 3
+
+static void blast_restore_ram(App* app) {
+    memcpy(app->tag, app->blast_saved, AMIIBO_TAG_SIZE);
+    app->dirty = false;
+}
 
 static void blast_restore(App* app) {
-    memcpy(app->tag, app->blast_saved, AMIIBO_TAG_SIZE);
-    if(app->loaded) pages_from_tag(app);
-    app->dirty = false;
+    blast_restore_ram(app);
+    /* nfc_device lives on the GUI thread; the worker may still own the
+     * listener copy. Rebuild pages only after that thread has exited. */
+    if(app->loaded && !app->blast_thread) pages_from_tag(app);
 }
 
 static void blast_touch_watchdog(App* app) {
@@ -2080,9 +2093,16 @@ static bool blast_nfc_held(const App* app) {
     return app->blast_thread != NULL;
 }
 
+/* Wait-free. Sets a flag on the NFC worker; does not touch SPI. The HAL
+ * bus stays acquired by blast_thread from nfc_alloc until nfc_free, so
+ * trx_reset / field reads from the GUI deadlock or busy-wait forever. */
 static void blast_nfc_abort_kick(void) {
     furi_hal_nfc_abort();
-    furi_hal_nfc_trx_reset();
+}
+
+static void blast_post_ui(App* app, uint8_t phase) {
+    app->blast_ui_phase = phase;
+    app->blast_ui_seq++;
 }
 
 static void blast_alert_busy(App* app) {
@@ -2174,18 +2194,15 @@ static int32_t blast_worker(void* context) {
     app->nfc = nfc_alloc();
     while(app->blasting) {
         if(!blast_worker_go_on_air(app)) {
-            if(app->blasting) {
-                view_dispatcher_send_custom_event(app->dispatcher, EventBlastFail);
-            }
+            if(app->blasting) blast_post_ui(app, BLAST_UI_FAIL);
             break;
         }
-        if(app->blasting) {
-            view_dispatcher_send_custom_event(app->dispatcher, EventBlastUiOnAir);
-        }
+        if(!app->blasting) break;
+        blast_post_ui(app, BLAST_UI_ON_AIR);
         blast_wait_ms(app, BLAST_SEND_MS);
         blast_worker_pause_nfc(app);
         if(!app->blasting) break;
-        view_dispatcher_send_custom_event(app->dispatcher, EventBlastUiPause);
+        blast_post_ui(app, BLAST_UI_PAUSE);
         blast_wait_ms(app, BLAST_PAUSE_MS);
     }
     blast_worker_release_nfc(app);
@@ -2198,10 +2215,8 @@ static void blast_try_reap(App* app) {
     furi_thread_join(app->blast_thread);
     furi_thread_free(app->blast_thread);
     app->blast_thread = NULL;
-    if(!app->blasting) {
-        if(app->emulating) stop_listener(app, false, false);
-        blast_restore(app);
-    }
+    /* Worker already stopped NFC. Never nfc_listener_stop on the GUI thread. */
+    if(!app->blasting) blast_restore(app);
 }
 
 static bool blast_reap_wait(App* app, uint32_t ms) {
@@ -2224,9 +2239,10 @@ static void blast_stop(App* app) {
     blast_nfc_abort_kick();
     notification_message(app->notifications, &sequence_blink_stop);
     blast_try_reap(app);
-    /* Do not join or nfc_listener_stop on the GUI thread while the worker
-     * may still be inside firmware nfc_stop(). That is the hard-lock. */
-    blast_restore(app);
+    /* RAM restore is enough for the tag view. pages_from_tag waits until
+     * reap so this path never blocks on nfc_stop or the SPI bus. */
+    blast_restore_ram(app);
+    if(app->loaded && !app->blast_thread) pages_from_tag(app);
     show_tag(app);
 }
 
@@ -2236,13 +2252,31 @@ static void blast_fail_ui(App* app) {
     blast_nfc_abort_kick();
     notification_message(app->notifications, &sequence_blink_stop);
     blast_try_reap(app);
-    blast_restore(app);
+    blast_restore_ram(app);
+    if(app->loaded && !app->blast_thread) pages_from_tag(app);
     if(!app->keys_loaded) {
         app_alert(app, "Key file needed", "Copy key_retail.bin\ninto the app folder.");
     } else {
         app_alert(app, "Not signed", "The dump did not\nmatch the key file.");
     }
     show_tag(app);
+}
+
+static void blast_apply_ui(App* app) {
+    uint32_t seq = app->blast_ui_seq;
+    if(seq == app->blast_ui_seen) return;
+    app->blast_ui_seen = seq;
+    if(!app->blasting) return;
+    uint8_t phase = app->blast_ui_phase;
+    if(phase == BLAST_UI_ON_AIR) {
+        blast_touch_watchdog(app);
+        blast_show(app, true);
+    } else if(phase == BLAST_UI_PAUSE) {
+        blast_touch_watchdog(app);
+        blast_show(app, false);
+    } else if(phase == BLAST_UI_FAIL) {
+        blast_fail_ui(app);
+    }
 }
 
 static void blast_start(App* app) {
@@ -2267,6 +2301,9 @@ static void blast_start(App* app) {
     memcpy(app->blast_saved, app->tag, AMIIBO_TAG_SIZE);
     app->blasting = true;
     app->blast_on_air = false;
+    app->blast_ui_phase = BLAST_UI_NONE;
+    app->blast_ui_seq = 0;
+    app->blast_ui_seen = 0;
     blast_touch_watchdog(app);
     blast_show(app, false);
 
@@ -2544,6 +2581,7 @@ static void app_tick(void* context) {
     App* app = context;
     if(app->current == ViewCleanup) cleanup_hold_tick(app);
     blast_try_reap(app);
+    blast_apply_ui(app);
     if(app->blasting) {
         uint32_t stall = furi_ms_to_ticks(BLAST_WATCHDOG_MS);
         if((furi_get_tick() - app->blast_phase_started) >= stall) {
@@ -3105,9 +3143,12 @@ static void section_key(const void* message, void* context) {
         }
         return;
     }
-    /* Blast: physical Back aborts (chrome shows left Back). */
+    /* Blast: kick abort from the input thread without waiting on the
+     * dispatcher queue. GUI Back still runs blast_stop for the tag view. */
     if(app->blasting && event->type == InputTypeShort && event->key == InputKeyBack) {
-        view_dispatcher_send_custom_event(app->dispatcher, EventBlastStop);
+        app->blasting = false;
+        app->blast_on_air = false;
+        blast_nfc_abort_kick();
         return;
     }
     if(event->type != InputTypeShort && event->type != InputTypeRepeat) return;
@@ -4136,33 +4177,22 @@ static bool back_event(void* context) {
         blast_stop(app);
         return true;
     }
+    if(app->blast_thread) {
+        blast_nfc_abort_kick();
+        blast_try_reap(app);
+        if(app->current == ViewEmulate) {
+            blast_restore_ram(app);
+            show_tag(app);
+            return true;
+        }
+        /* Already on the tag view: this Back leaves Blast. The worker may
+         * still hold NFC; Emulate/Blast will say "Still stopping". */
+    }
     if(app->playlist_running) {
         playlist_stop(app);
         return true;
     }
-    if(app->blast_thread) {
-        blast_nfc_abort_kick();
-        blast_try_reap(app);
-        if(app->blast_thread) {
-            if(app->current == ViewEmulate) {
-                blast_restore(app);
-                show_tag(app);
-                return true;
-            }
-            if(app->current == ViewTag) {
-                if(app->origin == OriginSaved || app->origin == OriginBlast) {
-                    show_file_list(app, true);
-                } else if(app->origin == OriginUnsaved) {
-                    show_file_list(app, false);
-                } else {
-                    show_database(app);
-                }
-                return true;
-            }
-            return true;
-        }
-    }
-    if(app->emulating || app->current == ViewEmulate) {
+    if((app->emulating || app->current == ViewEmulate) && !app->blast_thread) {
         stop_emulate(app);
         if((app->origin == OriginSaved || app->origin == OriginUnsaved) &&
            path_is_app_writable(furi_string_get_cstr(app->path))) {
@@ -4374,7 +4404,7 @@ int32_t flipper_amiibo_app(void* arg) {
         app->blast_on_air = false;
         blast_nfc_abort_kick();
         blast_reap_wait(app, BLAST_EXIT_JOIN_MS);
-        if(app->emulating) stop_listener(app, false, false);
+        /* If the worker is still inside nfc_stop, do not join it here. */
         notification_message(app->notifications, &sequence_blink_stop);
     }
     if(app->playlist_running) {
@@ -4383,7 +4413,7 @@ int32_t flipper_amiibo_app(void* arg) {
         playlist_paths_free(app);
     }
     if(app->reading) stop_read(app);
-    if(app->emulating) stop_emulate(app);
+    if(app->emulating && !app->blast_thread) stop_emulate(app);
     furi_timer_stop(app->menu_timer);
     furi_pubsub_unsubscribe(app->input_pubsub, app->input_subscription);
     furi_record_close(RECORD_INPUT_EVENTS);

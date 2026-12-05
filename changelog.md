@@ -1,6 +1,8 @@
 v1.5:
 Amiibo Database keeps a folder-list cache as `db_cache.bin` under `apps_data/flipper_amiibo`. The first open of a large library still scans; later opens reuse that list until a listing fingerprint (names, dir/file, sizes) no longer matches. Official Flipper FAP APIs do not expose a FatFS dirty-flag or per-folder Modified bit, so invalidation uses that fingerprint instead. The cache is never written under `/ext/nfc`. User Amiibo files are not modified.
 
+Back during Amiibo Blast (pause or on-air) returns to the tag view immediately. Abort no longer runs chip SPI reset or `nfc_stop` on the GUI thread, and the Blast worker does not wait on the GUI event queue. Favorites and `/ext/nfc` are not written.
+
 Settings has Refresh Database, below Sort lists and above the delete actions. It deletes only that apps_data cache file, then rebuilds the folder list the same way as a fingerprint miss (hourglass if it takes more than a moment). `/ext/nfc` and user Amiibo files are not changed.
 
 v1.4:
