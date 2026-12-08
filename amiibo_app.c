@@ -2572,7 +2572,7 @@ static void splash_draw(Canvas* canvas, void* model) {
     uint8_t frame = splash->frame;
     if(frame >= SPLASH_FRAME_COUNT) frame = SPLASH_FRAME_COUNT - 1;
     canvas_clear(canvas);
-    canvas_draw_xbm(canvas, 0, 0, SPLASH_WIDTH, SPLASH_HEIGHT, splash_frames[frame]);
+    canvas_draw_bitmap(canvas, 0, 0, SPLASH_WIDTH, SPLASH_HEIGHT, splash_frames[frame]);
     /* Version badge: small, bottom-right, over every splash frame (incl. hold). */
     char ver[12];
     snprintf(ver, sizeof(ver), "v%s", APP_VERSION);
@@ -3019,10 +3019,10 @@ static void menu_draw(Canvas* canvas, void* context) {
     const MenuModel* model = context;
     canvas_clear(canvas);
     uint8_t index = model->index % MENU_ICON_COUNT;
-    canvas_draw_xbm(canvas, -model->offset, 0, MENU_ICON_WIDTH, MENU_ICON_HEIGHT, menu_icons[index]);
+    canvas_draw_bitmap(canvas, -model->offset, 0, MENU_ICON_WIDTH, MENU_ICON_HEIGHT, menu_icons[index]);
     if(model->offset > 0) {
         uint8_t next = (index + 1) % MENU_ICON_COUNT;
-        canvas_draw_xbm(
+        canvas_draw_bitmap(
             canvas,
             MENU_ICON_WIDTH - model->offset,
             0,
@@ -3031,7 +3031,7 @@ static void menu_draw(Canvas* canvas, void* context) {
             menu_icons[next]);
     } else if(model->offset < 0) {
         uint8_t prev = (index + MENU_ICON_COUNT - 1) % MENU_ICON_COUNT;
-        canvas_draw_xbm(
+        canvas_draw_bitmap(
             canvas,
             -MENU_ICON_WIDTH - model->offset,
             0,
